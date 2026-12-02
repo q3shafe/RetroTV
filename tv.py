@@ -2301,6 +2301,13 @@ class RetroTV(tk.Tk):
         self._make_btn(row2, "📼 LIBRARY", self._dvr_open_manager, side=tk.RIGHT, padx=(2, 2), tooltip="DVR recording library")
         self._dvr_btn = self._make_btn(row2, "● REC", self._dvr_toggle, side=tk.RIGHT, padx=(2, 2), tooltip="Start / stop recording")
         self._dvr_btn.config(fg="#cc0000")
+        # Restore the state-correct background on mouse-leave. Bound once with
+        # add='+' so it runs after (and never replaces) the tooltip's <Leave>.
+        self._dvr_btn.bind(
+            "<Leave>",
+            lambda e: self._dvr_btn.config(
+                bg="#2a0000" if (self._dvr_process and self._dvr_process.poll() is None) else "#2a1f10"),
+            add='+')
         self._sleep_btn = self._make_btn(row2, "⏾ SLEEP", self._show_sleep_dialog, side=tk.RIGHT, padx=(2, 2), tooltip="Sleep timer")
         donate_btn = tk.Label(row2, text="♥  Support This Project",
             font=font.Font(family="Courier New", size=9, underline=True), fg=self.AMBER_DIM, bg="#1c1308", cursor="hand2")
@@ -7035,13 +7042,9 @@ class RetroTV(tk.Tk):
         if recording:
             self._dvr_btn.config(text="■ STOP REC", fg="#ff4444", bg="#2a0000",
                                  highlightbackground="#cc0000")
-            self._dvr_btn.unbind("<Leave>")
-            self._dvr_btn.bind("<Leave>", lambda e: self._dvr_btn.config(bg="#2a0000"))
         else:
             self._dvr_btn.config(text="● REC", fg="#cc0000", bg="#2a1f10",
                                  highlightbackground=self.AMBER_DIM)
-            self._dvr_btn.unbind("<Leave>")
-            self._dvr_btn.bind("<Leave>", lambda e: self._dvr_btn.config(bg="#2a1f10"))
 
     def _dvr_blink_start(self):
         """Place the on-screen ● REC indicator and start blinking."""
