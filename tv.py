@@ -3824,8 +3824,9 @@ class RetroTV(tk.Tk):
             return
         if isinstance(widget, (tk.Listbox, tk.Text, tk.Scrollbar, ttk.Scrollbar, ttk.Treeview)):
             return
-        if widget is getattr(self, '_guide_canvas', None):
-            return
+        guide = getattr(self, '_guide_frame', None)
+        if guide and str(widget).startswith(str(guide)):
+            return                              # the guide scrolls itself
         if event.num in (4, 5):                 # X11
             delta = 120 if event.num == 4 else -120
         else:
@@ -4131,6 +4132,8 @@ class RetroTV(tk.Tk):
         VLC draws into its own child windows, which otherwise keep the mouse.
         A disabled window is skipped by Windows hit-testing, so input lands on
         video_frame instead.  VLC recreates the windows, hence the polling.
+        Only VLC's windows: the channel guide and its widgets also live inside
+        video_frame and must keep their input.
         """
         if sys.platform != 'win32':
             return
@@ -4138,8 +4141,10 @@ class RetroTV(tk.Tk):
             import ctypes.wintypes as wt
             user32 = ctypes.windll.user32
             EnumProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            name = ctypes.create_unicode_buffer(64)
             def _disable(child, lparam):
-                if user32.IsWindowEnabled(wt.HWND(child)):
+                user32.GetClassNameW(wt.HWND(child), name, len(name))
+                if name.value.startswith("VLC") and user32.IsWindowEnabled(wt.HWND(child)):
                     user32.EnableWindow(wt.HWND(child), False)
                 return True
             user32.EnumChildWindows(wt.HWND(self.video_frame.winfo_id()), EnumProc(_disable), 0)
