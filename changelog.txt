@@ -1,6 +1,17 @@
 RetroTV Changelog
 =================
 
+2.2.4
+-----
+- The mouse scroll wheel now controls the volume, including over the video picture.
+- Clicking a volume slider now jumps straight to that level instead of moving one step at a time.
+- Holding a click on the position slider no longer throws the thumb to the start or end.
+
+2.2.3
+-----
+- The position slider now seeks to exactly where you click, and no longer snaps back briefly after a seek.
+- Phone remote: the position slider moves in 1-second steps, and the channel up/down buttons are larger.
+
 2.2.2
 -----
 - NEW: Linux build - a .deb package (Debian/Ubuntu, x86_64) and a standalone binary.

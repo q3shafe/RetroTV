@@ -721,7 +721,7 @@ def _save_news_state(state: dict):
 # ─────────────────────────────────────────────
 #  Main Application
 # ─────────────────────────────────────────────
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.2.4"
 class RetroTV(tk.Tk):
     def report_callback_exception(self, exc, val, tb):
         """Route Tk callback exceptions into retrotv.log.
@@ -944,6 +944,9 @@ class RetroTV(tk.Tk):
         self.bind("<XF86AudioRaiseVolume>", lambda e: self._volume_up())
         self.bind("<XF86AudioLowerVolume>", lambda e: self._volume_down())
         self.bind("<XF86AudioMute>",        lambda e: self._toggle_mute())
+        self._wheel_delta = 0
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(seq, self._on_mousewheel)
         self.bind("<Control-l>", lambda e: self._open_log_file())
         self.bind("<Control-L>", lambda e: self._open_log_file())
         self.bind("<r>", lambda e: self._dvr_toggle())
@@ -2294,6 +2297,7 @@ class RetroTV(tk.Tk):
         self.vol_var = tk.IntVar(value=80)
         self.vol_slider = ttk.Scale(row2, from_=0, to=100, variable=self.vol_var, orient=tk.HORIZONTAL, command=self._on_volume, length=90)
         self.vol_slider.pack(side=tk.RIGHT, padx=(0, 4))
+        self.vol_slider.bind("<ButtonPress-1>", lambda e: self._scale_jump(e))
         tk.Label(row2, text="VOL", font=self.font_small, fg=self.AMBER_DIM, bg="#1c1308").pack(side=tk.RIGHT, padx=(8, 2))
         self._make_btn(row2, "⛶", self._toggle_fullscreen, side=tk.RIGHT, padx=(2, 4), tooltip="Toggle fullscreen  [F11]")
         self.sub_btn  = self._make_btn(row2, "CC", self._toggle_subtitles, side=tk.RIGHT, padx=(2, 2), tooltip="Toggle subtitles")
@@ -2839,6 +2843,7 @@ class RetroTV(tk.Tk):
                 length=130,
             )
             vol_slider.pack(side=tk.RIGHT, padx=(0, 2))
+            vol_slider.bind("<ButtonPress-1>",   lambda e: self._scale_jump(e))
             vol_slider.bind("<Motion>",          lambda e: self._fs_overlay_reset_timer())
             vol_slider.bind("<ButtonRelease-1>", lambda e: self.after(30, self._fs_overlay_refocus))
             tk.Label(parent, text="VOL", font=("Courier New", 9),
@@ -2918,6 +2923,7 @@ class RetroTV(tk.Tk):
         if frac is not None:
             self._playhead_seek_frac = frac
             self.playhead_var.set(frac)
+            event.widget.update_idletasks()
 
     def _fs_overlay_seek_release(self, event):
         self._fs_overlay_seek_dragging = False
@@ -3134,6 +3140,20 @@ class RetroTV(tk.Tk):
         except Exception:
             w = widget.winfo_width()
             return max(0.0, min(1.0, event.x / w)) if w > 0 else None
+    @staticmethod
+    def _scale_jump(event):
+        """Move a ttk.Scale straight to the clicked point.
+
+        ttk's default trough click only steps by 1.  This runs before the class
+        binding, so once the thumb has been redrawn under the cursor, ttk treats
+        the same press as the start of a drag.
+        """
+        widget = event.widget
+        if 'slider' in widget.identify(event.x, event.y):
+            return                              # grabbing the thumb: plain drag
+        value = widget.get(event.x, event.y)
+        widget.set(round(value))                # also calls the slider's command
+        widget.update_idletasks()
     def _seek_to_frac(self, frac):
         """Seek to frac and keep the poll loop from snapping the playhead back
         to the old position while VLC is still finishing the seek."""
@@ -3149,6 +3169,7 @@ class RetroTV(tk.Tk):
         self._playhead_seek_frac = frac
         if frac is not None:
             self.playhead_var.set(frac)
+            self.playhead_slider.update_idletasks()
     def _playhead_release(self, event):
         self._playhead_dragging = False
         frac = self._scale_frac_at(self.playhead_slider, event)
@@ -3794,6 +3815,31 @@ class RetroTV(tk.Tk):
         if self._guide_player:
             try: self._guide_player.audio_set_volume(vol)
             except Exception: pass
+    def _on_mousewheel(self, event):
+        """Scroll wheel adjusts volume, except over lists, the guide and dialogs."""
+        widget = event.widget
+        if not isinstance(widget, tk.Misc):
+            return
+        if widget.winfo_toplevel() not in (self, self._fs_overlay_frame):
+            return
+        if isinstance(widget, (tk.Listbox, tk.Text, tk.Scrollbar, ttk.Scrollbar, ttk.Treeview)):
+            return
+        if widget is getattr(self, '_guide_canvas', None):
+            return
+        if event.num in (4, 5):                 # X11
+            delta = 120 if event.num == 4 else -120
+        else:
+            delta = event.delta
+        self._wheel_volume(delta)
+        if self._fs_overlay_visible:
+            self._fs_overlay_reset_timer()
+    def _wheel_volume(self, delta):
+        # Accumulate so high-resolution wheels and touchpads don't race to 0/100
+        self._wheel_delta += delta
+        notches = int(self._wheel_delta / 120)
+        self._wheel_delta -= notches * 120
+        for _ in range(abs(notches)):
+            self._volume_up() if notches > 0 else self._volume_down()
     def _volume_up(self):
         new_vol = min(100, self.vol_var.get() + 5)
         self.vol_var.set(new_vol); self._set_volume(new_vol); self._show_volume_osd(new_vol)
@@ -4079,8 +4125,29 @@ class RetroTV(tk.Tk):
     # ══════════════════════════════════════════
     #  Polling & Retry Logic
     # ══════════════════════════════════════════
+    def _release_video_mouse(self):
+        """Let mouse input over the picture reach Tk (scroll wheel, double-click).
+
+        VLC draws into its own child windows, which otherwise keep the mouse.
+        A disabled window is skipped by Windows hit-testing, so input lands on
+        video_frame instead.  VLC recreates the windows, hence the polling.
+        """
+        if sys.platform != 'win32':
+            return
+        try:
+            import ctypes.wintypes as wt
+            user32 = ctypes.windll.user32
+            EnumProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            def _disable(child, lparam):
+                if user32.IsWindowEnabled(wt.HWND(child)):
+                    user32.EnableWindow(wt.HWND(child), False)
+                return True
+            user32.EnumChildWindows(wt.HWND(self.video_frame.winfo_id()), EnumProc(_disable), 0)
+        except Exception:
+            pass
     def _poll_vlc(self):
         if self._closing: return
+        self._release_video_mouse()
         if self.player and self.channels:
             state = getattr(self, '_vlc_state', vlc.State.NothingSpecial)
             t_ms = getattr(self, '_vlc_time_ms', 0); total = getattr(self, '_vlc_len_ms', 0)
