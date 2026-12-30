@@ -2,7 +2,7 @@
 
 A Python desktop application that simulates the experience of watching a 1990s CRT television. RetroTV plays live internet streams and local video playlists through a nostalgic amber-glow interface complete with scanlines, static noise, and commercial breaks.
 
-**Current version: 2.2.4**
+**Current version: 2.2.5**
 
 **Website: [https://retrotv.n5net.com](https://retrotv.n5net.com)**
 
@@ -41,12 +41,12 @@ The installer targets 64-bit Windows and installs to `C:\RetroTV` by default. A 
 
 ## Linux
 
-RetroTV runs on Linux as a native `.deb` package (Debian / Ubuntu, 64-bit) or a standalone binary. Download them from the **[GitHub releases page](https://github.com/q3shafe/RetroTV/releases/tag/v2.2.4)**.
+RetroTV runs on Linux as a native `.deb` package (Debian / Ubuntu, 64-bit) or a standalone binary. Download them from the **[GitHub releases page](https://github.com/q3shafe/RetroTV/releases/tag/v2.2.5)**.
 
 **Install the `.deb`** (this also installs the VLC libraries it needs):
 
 ```
-sudo apt install ./retrotv_2.2.4_amd64.deb
+sudo apt install ./retrotv_2.2.5_amd64.deb
 ```
 
 Use `apt install` rather than `dpkg -i` so dependencies are resolved automatically. Then launch **RetroTV** from your application menu, or run `retrotv`. To remove it: `sudo apt remove retrotv`.
@@ -98,7 +98,7 @@ More screenshots and the full feature tour are on the [website](https://retrotv.
 - **Local Channel Editor** — Edit a local channel's tracks in-app ("Edit Tracks" or double-click the channel): drag to reorder, sort A–Z, insert, remove, and flag missing files.
 - **Commercial Breaks** — Automatically plays 2–4 random commercials between playlist tracks. Drop video files into a `commercials/` folder or point to a `commercials.xspf` playlist.
 - **Channel Guide (CH 00)** — Built-in scrolling cable-style guide showing all channels.
-- **EPG (Electronic Program Guide)** — Live program schedule data loaded from XMLTV sources. Press `G` on any live channel to see an overlay with what's on now and what's coming up. Right-click a channel → **Preview Guide** to see its schedule without changing what you're watching.
+- **EPG (Electronic Program Guide)** — Live program schedule data loaded from XMLTV sources. Press `G` on any live channel to see an overlay with what's on now and what's coming up, including descriptions of the current show and the next three (scroll with the mouse wheel). Right-click a channel → **Preview Guide** to see its schedule without changing what you're watching.
 - **Phone Remote** — Control RetroTV from any phone browser on your local network, no app needed. See [Phone Remote](#phone-remote).
 - **DVR Recording** — Record any live channel on demand. Press `R` to start/stop. A blinking red dot appears while recording. Recordings are saved as `.ts` files in the `recordings/` folder.
 - **DVR Scheduler** — Schedule recordings by time using the built-in schedule manager (`DVR SCHED` button). Run `dvr_scheduler.py` in the background to capture scheduled shows even when the main app is closed. Supports simultaneous recording of multiple channels.

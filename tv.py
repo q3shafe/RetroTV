@@ -542,6 +542,24 @@ def _get_epg_now_next(epg_data, channel_id):
             break
     return current, next_prog
 
+def _get_epg_upcoming(epg_data, channel_id, count=4):
+    """Return up to `count` programmes from now on: the current one (if any)
+    first, then the ones that follow."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    out = []
+    for p in epg_data.get(channel_id) or []:
+        stop = p.get('stop') or (p['start'] + datetime.timedelta(hours=1))
+        if stop > now_utc:
+            out.append(p)
+            if len(out) >= count:
+                break
+    return out
+
+def _get_prog_desc(prog):
+    """Return the description, or '' if missing or just a copy of the title."""
+    desc = ' '.join((prog.get('desc') or '').split())
+    return '' if desc.lower() == (prog.get('title') or '').strip().lower() else desc
+
 def _format_prog_title(prog):
     """Return display title, using subtitle when title is generic like 'MOVIE'."""
     if prog is None:
@@ -721,7 +739,7 @@ def _save_news_state(state: dict):
 # ─────────────────────────────────────────────
 #  Main Application
 # ─────────────────────────────────────────────
-APP_VERSION = "2.2.4"
+APP_VERSION = "2.2.5"
 class RetroTV(tk.Tk):
     def report_callback_exception(self, exc, val, tb):
         """Route Tk callback exceptions into retrotv.log.
@@ -854,11 +872,14 @@ class RetroTV(tk.Tk):
         self._epg_overlay_active   = False
         self._epg_overlay_preview  = False
         self._epg_overlay_frame    = None
+        self._epg_overlay_ch       = None
+        self._epg_overlay_desc     = None
         self._epg_overlay_after_id = None
         # ── Fullscreen mouse-triggered control overlay ────────────────────
         self._fs_overlay_frame        = None
         self._fs_overlay_after_id     = None
         self._fs_overlay_visible      = False
+        self._fs_overlay_h            = 0
         self._fs_overlay_seek_dragging = False
         self._fs_overlay_seek_slider  = None
         self._fs_pp_btn               = None
@@ -895,6 +916,7 @@ class RetroTV(tk.Tk):
         # VLC
         self.vlc_instance = None
         self.player       = None
+        self._audio_sync_vol = None    # volume still to be confirmed by VLC
         self._settings = _load_settings_file()
         # ── First-run detection ──────────────────────────────────────────────
         # Show the setup wizard when neither config file exists yet (fresh install
@@ -1089,6 +1111,11 @@ class RetroTV(tk.Tk):
         # Refresh guide if it's currently open
         if self._guide_active and self._guide_canvas:
             self._draw_epg_grid()
+        # Same for the schedule strip (it may be showing "Loading...")
+        if self._epg_overlay_active and self._epg_overlay_prog_canvas:
+            self._draw_epg_overlay_canvas(self._epg_overlay_prog_canvas, self._epg_overlay_ch)
+            self._fill_epg_descriptions()
+            self._place_epg_overlay()
     def _on_epg_error(self, msg, silent=False):
         self._epg_loading = False
         print(f"[EPG] Error: {msg}")
@@ -1777,11 +1804,33 @@ class RetroTV(tk.Tk):
                            vsn_fn is not None, want_debug)
         except Exception as exc:
             _log_vlc.warning("could not install libvlc log hook: %s", exc)
+    def _sync_audio(self):
+        """Push the wanted volume and mute state to VLC (worker thread only).
+
+        Mute is always set explicitly, on or off: Windows remembers it per app
+        across restarts, so a fresh player can start muted while the UI shows
+        it unmuted.  Returns True, and clears the pending sync, once VLC
+        confirms both; until the audio output exists it ignores them.
+        """
+        vol   = self._audio_sync_vol
+        muted = bool(getattr(self, '_muted', False))
+        with self._vlc_lock:
+            self.player.audio_set_volume(vol)
+            self.player.audio_set_mute(muted)
+            ok = (self.player.audio_get_volume() == vol
+                  and self.player.audio_get_mute() == int(muted))
+        if ok:
+            self._audio_sync_vol = None
+        return ok
     def _vlc_worker(self):
         while True:
             try:
                 item = self._vlc_queue.get(timeout=0.25)
             except queue.Empty:
+                # Audio output came up late (slow stream): finish the sync now.
+                if self._audio_sync_vol is not None:
+                    try: self._sync_audio()
+                    except Exception: pass
                 self._post_vlc_state()
                 continue
             if item is None:
@@ -1843,6 +1892,7 @@ class RetroTV(tk.Tk):
                         self.player.set_media(media)
                         self.player.play()
                         self.player.audio_set_volume(vol)
+                        self._audio_sync_vol = vol
                     # Wait for Playing state outside the lock so _post_vlc_state
                     # can still read player state from the main thread.
                     # We always wait (not just when seek_ms > 0) so we can re-apply
@@ -1873,7 +1923,7 @@ class RetroTV(tk.Tk):
                     if reached_playing:
                         _log_vlc.info("play_media reached Playing in %.2fs",
                                       _time.monotonic() - t0)
-                        # Retry until audio_get_volume() confirms the value was
+                        # Retry until VLC confirms the volume and mute state were
                         # accepted.  VLC's audio output pipeline can take a few
                         # extra milliseconds to initialise after entering Playing
                         # state, during which audio_set_volume() is silently
@@ -1881,22 +1931,14 @@ class RetroTV(tk.Tk):
                         for _attempt in range(20):
                             if self._closing:
                                 return
-                            with self._vlc_lock:
-                                self.player.audio_set_volume(vol)
-                                actual_vol = self.player.audio_get_volume()
-                            # audio_get_volume() returns -1 while the audio
-                            # pipeline is still initialising; skip those.
-                            if actual_vol >= 0 and actual_vol == vol:
+                            if self._sync_audio():
                                 break
                             _time.sleep(0.05)
                         else:
                             _log_vlc.warning(
-                                "play_media: volume did not settle to %d "
-                                "(last reported=%d)", vol, actual_vol)
+                                "play_media: audio not ready yet; will keep "
+                                "applying volume %d / mute state", vol)
                         with self._vlc_lock:
-                            # Re-apply mute state — VLC resets this on new media.
-                            if getattr(self, '_muted', False):
-                                self.player.audio_set_mute(True)
                             # Re-apply subtitle state — VLC resets track selection on new media.
                             if getattr(self, '_subs_on', False):
                                 self.player.video_set_spu(0)
@@ -1918,6 +1960,8 @@ class RetroTV(tk.Tk):
                     with self._vlc_lock:
                         self.player.pause()
                 elif cmd == 'set_volume':
+                    if self._audio_sync_vol is not None:
+                        self._audio_sync_vol = args[0]
                     with self._vlc_lock:
                         self.player.audio_set_volume(args[0])
                 elif cmd == 'set_mute':
@@ -2402,9 +2446,10 @@ class RetroTV(tk.Tk):
         overlay = tk.Frame(self.screen_frame, bg="#000000",
                            highlightthickness=2 if preview else 1,
                            highlightbackground=border_col)
-        overlay.place(relx=0, rely=1.0, anchor="sw", relwidth=1.0, height=130)
-        overlay.lift()
         self._epg_overlay_frame = overlay
+        self._epg_overlay_ch    = ch
+        self._place_epg_overlay()
+        overlay.lift()
         # Semi-transparent backing canvas
         bg_canvas = tk.Canvas(overlay, bg="#000011", highlightthickness=0)
         bg_canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
@@ -2434,12 +2479,71 @@ class RetroTV(tk.Tk):
             tune_btn.bind("<Button-1>", lambda e, i=preview_idx: self._tune_channel(i))
         # Programme cells canvas
         prog_canvas = tk.Canvas(overlay, bg="#000022", highlightthickness=0)
-        prog_canvas.place(relx=0, rely=0, y=22, relwidth=1, relheight=1, height=-22)
+        prog_canvas.place(relx=0, rely=0, y=22, relwidth=1, height=self._EPG_STRIP_H - 24)
         prog_canvas.bind("<Configure>", lambda e: self._draw_epg_overlay_canvas(prog_canvas, ch))
         self._epg_overlay_prog_canvas = prog_canvas
-        self._epg_overlay_ch          = ch
+        # Descriptions under the timeline (only visible when the strip is taller)
+        desc = tk.Text(overlay, bg="#000011", fg="#ccddff", bd=0, highlightthickness=0,
+                       wrap="word", padx=10, pady=6, cursor="arrow", takefocus=0,
+                       font=("Courier New", 10), state=tk.DISABLED)
+        desc.place(relx=0, rely=0, y=self._EPG_STRIP_H - 2, relwidth=1,
+                   relheight=1, height=-(self._EPG_STRIP_H - 2))
+        desc.tag_configure("now",   foreground=self.GUIDE_GREEN,  font=("Courier New", 10, "bold"))
+        desc.tag_configure("label", foreground=self.GUIDE_ACCENT, font=("Courier New", 10, "bold"))
+        desc.tag_configure("time",  foreground=self.GUIDE_GRAY)
+        desc.tag_configure("title", foreground=self.GUIDE_WHITE,  font=("Courier New", 10, "bold"))
+        desc.tag_configure("desc",  lmargin1=20, lmargin2=20, spacing3=8)
+        desc.tag_configure("none",  foreground="#667799")
+        # Read-only: don't let clicks take keyboard focus or select text
+        for seq in ("<Button-1>", "<B1-Motion>", "<Double-Button-1>", "<Triple-Button-1>"):
+            desc.bind(seq, lambda e: "break")
+        self._epg_overlay_desc     = desc
+        self._epg_overlay_desc_key = None
+        self._fill_epg_descriptions()
         # Auto-refresh every 30 s
         self._epg_overlay_after_id = self.after(30000, self._refresh_epg_overlay)
+    _EPG_STRIP_H = 130      # header + timeline
+    _EPG_DESC_H  = 230      # description panel below it
+    def _epg_overlay_progs(self):
+        """Programmes to describe in the open strip ([] for playlists / no data)."""
+        ch = self._epg_overlay_ch
+        if ch is None or ch.is_local or not self._epg_loaded or not ch.channel_id:
+            return []
+        return _get_epg_upcoming(self._epg_data, ch.channel_id)
+    def _place_epg_overlay(self):
+        """Size the strip to the video area; sit above the fullscreen control bar."""
+        if not self._epg_overlay_frame:
+            return
+        height = self._EPG_STRIP_H
+        if self._epg_overlay_progs():
+            room   = int(self.screen_frame.winfo_height() * 0.65)
+            height = max(height, min(height + self._EPG_DESC_H, room))
+        bar_h = self._fs_overlay_h if self._fs_overlay_visible else 0
+        self._epg_overlay_frame.place(relx=0, rely=1.0, y=-bar_h, anchor="sw",
+                                      relwidth=1.0, height=height)
+    def _fill_epg_descriptions(self):
+        """Write the current and upcoming programmes into the description panel."""
+        t = self._epg_overlay_desc
+        if t is None:
+            return
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        rows, labels = [], ["NEXT", "THEN", "THEN", "THEN"]
+        for p in self._epg_overlay_progs():
+            is_now = p['start'] <= now_utc
+            rows.append(("▶ NOW" if is_now else "  " + labels.pop(0), is_now,
+                         _format_time_range(p), _format_prog_title(p), _get_prog_desc(p)))
+        if rows == self._epg_overlay_desc_key:
+            return                              # unchanged: keep the scroll position
+        self._epg_overlay_desc_key = rows
+        t.config(state=tk.NORMAL)
+        t.delete("1.0", tk.END)
+        for label, is_now, when, title, text in rows:
+            t.insert(tk.END, f"{label:<7}", "now" if is_now else "label")
+            t.insert(tk.END, f"{when}  ", "time")
+            t.insert(tk.END, f"{title}\n", "title")
+            t.insert(tk.END, (text or "No description available.") + "\n",
+                     "desc" if text else ("desc", "none"))
+        t.config(state=tk.DISABLED)
     def _draw_epg_overlay_canvas(self, c, ch):
         """Render EPG programme blocks onto the overlay canvas."""
         c.delete("all")
@@ -2655,6 +2759,8 @@ class RetroTV(tk.Tk):
         if ch and pc:
             try:
                 self._draw_epg_overlay_canvas(pc, ch)
+                self._fill_epg_descriptions()
+                self._place_epg_overlay()
             except Exception:
                 pass
         # Refresh more frequently for local playlists (track progress updates)
@@ -2677,6 +2783,7 @@ class RetroTV(tk.Tk):
                 pass
             self._epg_overlay_frame = None
         self._epg_overlay_prog_canvas = None
+        self._epg_overlay_desc        = None
         self._epg_overlay_ch          = None
         if hasattr(self, 'epg_btn'):
             self.epg_btn.config(fg=self.AMBER, bg="#2a1f10")
@@ -2718,8 +2825,50 @@ class RetroTV(tk.Tk):
             pos = None
         if pos and pos != self._fs_last_mouse_pos:
             self._fs_last_mouse_pos = pos
-            self._fs_mouse_move()
+            # The cursor position is global: ignore it while another app is in
+            # use, or the always-on-top bar pops up over that app and refocuses us.
+            if self._app_is_foreground():
+                self._fs_mouse_move()
         self._fs_poll_id = self.after(100, self._fs_poll_mouse)
+
+    def _app_is_foreground(self):
+        """True if the active window belongs to this process (always True off Windows)."""
+        if sys.platform != 'win32':
+            return True
+        try:
+            import ctypes.wintypes as wt
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wt.HWND
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(wt.HWND(user32.GetForegroundWindow()), ctypes.byref(pid))
+            return pid.value == os.getpid()
+        except Exception:
+            return True
+
+    def _sync_topmost(self):
+        """Make the window's real always-on-top state match the setting.
+
+        Asks Windows directly rather than Tk, whose own record can be right
+        while the actual window style is not.
+        """
+        if self._closing or self.is_fullscreen:
+            return
+        want = bool(self._settings.get('always_on_top', False))
+        try:
+            self.attributes('-topmost', want)
+            if sys.platform != 'win32':
+                return
+            import ctypes.wintypes as wt
+            user32 = ctypes.windll.user32
+            user32.GetAncestor.restype = wt.HWND
+            hwnd = wt.HWND(user32.GetAncestor(wt.HWND(self.winfo_id()), 2))   # GA_ROOT
+            is_top = bool(user32.GetWindowLongW(hwnd, -20) & 0x8)             # WS_EX_TOPMOST
+            if is_top != want:
+                log.warning("window topmost=%s after fullscreen, wanted %s; correcting", is_top, want)
+                # HWND_TOPMOST / HWND_NOTOPMOST; NOSIZE | NOMOVE | NOACTIVATE
+                user32.SetWindowPos(hwnd, wt.HWND(-1 if want else -2), 0, 0, 0, 0, 0x13)
+        except Exception as exc:
+            log.warning("could not sync topmost state: %s", exc)
 
     def _fs_mouse_move(self, event=None):
         """Called on any detected cursor movement while in fullscreen."""
@@ -2793,6 +2942,8 @@ class RetroTV(tk.Tk):
         ch       = self.channels[self.current_channel_idx] if self.channels else None
         is_local = bool(ch and ch.is_local and not self._in_commercial)
         bar_h    = 80 if is_local else 60
+        self._fs_overlay_h = bar_h
+        self._place_epg_overlay()
 
         # Use the monitor rect saved at FS-enter time — winfo_* can be stale
         # because the resize hasn't committed to the OS yet when the first
@@ -2949,6 +3100,7 @@ class RetroTV(tk.Tk):
     def _hide_fs_overlay(self):
         """Destroy the fullscreen control overlay Toplevel."""
         self._fs_overlay_visible = False
+        self._place_epg_overlay()
         if self._fs_overlay_after_id:
             try: self.after_cancel(self._fs_overlay_after_id)
             except Exception: pass
@@ -3634,6 +3786,7 @@ class RetroTV(tk.Tk):
         """Reposition OSD labels and watermark when the video area changes size."""
         self._on_watermark_resize(event)
         self._reposition_osd()
+        self._place_epg_overlay()
     def _reposition_osd(self):
         """Re-place OSD labels at the top-right of the video area (if visible)."""
         try:
@@ -4120,6 +4273,9 @@ class RetroTV(tk.Tk):
         # Defer hook reinstall until the layout has fully settled so VLC's child
         # window has a stable HWND to subclass.
         self.after(500, self._install_vlc_dblclick_hook)
+        # Now, and again once Windows has finished rebuilding the frame.
+        self._sync_topmost()
+        self.after(600, self._sync_topmost)
         if self._settings.get('suppress_screensaver', True):
             _suppress_screensaver(False)
 
@@ -4868,9 +5024,7 @@ class RetroTV(tk.Tk):
                 elif sys.platform == 'darwin':
                     self._guide_player.set_nsobject(self._guide_video_frame.winfo_id())
                 self._guide_player.play()
-                self._guide_player.audio_set_volume(self.vol_var.get())
-                if getattr(self, '_muted', False):
-                    self._guide_player.audio_set_mute(True)
+                self._guide_sync_audio(self._guide_player)
                 # Show which channel is playing in the preview pane if it was randomly chosen
                 if preview_ch_name:
                     # Place on the parent frame (outside VLC's render surface)
@@ -4907,6 +5061,21 @@ class RetroTV(tk.Tk):
         self.ch_strip.config(text="  CH 00  ·  CABLE GUIDE  ·  INFO  ")
         self.local_row.pack_forget()
         self.filename_row.pack_forget()
+    def _guide_sync_audio(self, player, tries=40):
+        """Apply volume and mute to the guide preview, retrying until it sticks."""
+        if self._closing or player is not self._guide_player:
+            return
+        vol   = self.vol_var.get()
+        muted = bool(getattr(self, '_muted', False))
+        try:
+            player.audio_set_volume(vol)
+            player.audio_set_mute(muted)
+            if player.audio_get_volume() == vol and player.audio_get_mute() == int(muted):
+                return
+        except Exception:
+            return
+        if tries > 0:
+            self.after(250, self._guide_sync_audio, player, tries - 1)
     def _hide_guide(self):
         """Tear down the guide overlay."""
         if not self._guide_active: return
@@ -7464,7 +7633,7 @@ class RetroTV(tk.Tk):
             except Exception: pass
         title     = _format_prog_title(prog)
         time_str  = _format_time_range(prog)
-        desc      = prog.get('desc', '')
+        desc      = _get_prog_desc(prog)
         cat       = prog.get('category', '')
         start_iso = prog['start'].isoformat() if prog.get('start') else ''
         already   = self._dvr_is_scheduled(ch.channel_id, start_iso)
@@ -7483,8 +7652,6 @@ class RetroTV(tk.Tk):
             gy = c.winfo_rooty() + c.winfo_height() // 2
         except Exception:
             gx, gy = 500, 350
-        pw, ph = 400, 230
-        popup.geometry(f"{pw}x{ph}+{gx - pw // 2}+{gy - ph // 2}")
 
         border = tk.Frame(popup, bg=self.AMBER, bd=0)
         border.pack(fill=tk.BOTH, expand=True, padx=2, pady=2)
@@ -7518,7 +7685,7 @@ class RetroTV(tk.Tk):
                      font=font.Font(family="Courier New", size=8),
                      fg="#6688cc", bg="#1c1308", anchor="w").pack(fill=tk.X)
         if desc:
-            tk.Label(body, text=desc[:160] + ('…' if len(desc) > 160 else ''),
+            tk.Label(body, text=desc,
                      font=font.Font(family="Courier New", size=8),
                      fg=self.TEXT_CLR, bg="#1c1308",
                      anchor="nw", wraplength=370, justify="left").pack(fill=tk.X, pady=(4, 0))
@@ -7558,6 +7725,10 @@ class RetroTV(tk.Tk):
                   cursor="hand2", highlightthickness=1,
                   highlightbackground=self.AMBER_DIM).pack(side=tk.RIGHT)
 
+        # Tall enough for the whole description
+        popup.update_idletasks()
+        pw, ph = 400, max(230, popup.winfo_reqheight())
+        popup.geometry(f"{pw}x{ph}+{gx - pw // 2}+{gy - ph // 2}")
         popup.bind("<Escape>", lambda e: popup.destroy())
         popup.grab_set()
         popup.focus_force()

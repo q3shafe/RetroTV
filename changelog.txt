@@ -1,6 +1,14 @@
 RetroTV Changelog
 =================
 
+2.2.5
+-----
+- NEW: The schedule overlay (G) now lists the current show and the next three with their full descriptions. Scroll with the mouse wheel.
+- Clicking a show in the channel guide now displays its whole description instead of cutting it off.
+- Fixed channels starting silent until you muted and unmuted the player.
+- Fixed the fullscreen control bar popping up over other apps you are using.
+- Windows: leaving fullscreen now makes sure the window does not stay on top of other windows.
+
 2.2.4
 -----
 - The mouse scroll wheel now controls the volume, including over the video picture.
